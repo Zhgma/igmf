@@ -13,8 +13,8 @@ DATA_SPLIT: {
 }
 
 INFO_PATH: {
-    'train': [nuscenes_infos_10sweeps_train.pkl],
-    'test': [nuscenes_infos_10sweeps_val.pkl],
+    'train': [nuscenes_infos_10sweeps_train_withimg.pkl],
+    'test': [nuscenes_infos_10sweeps_val_withimg.pkl],
 }
 
 POINT_CLOUD_RANGE: [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]

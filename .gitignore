@@ -47,3 +47,5 @@ ckpts
 
 # === Git自身 ===
 .git/
+
+tools/slurm*

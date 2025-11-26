@@ -7,6 +7,7 @@ from .point_intra_part_head import PointIntraPartOffsetHead
 from .center_head import CenterHead
 from .voxelnext_head import VoxelNeXtHead
 from .transfusion_head import TransFusionHead
+from .mamba_head import MambaHead
 from .bev_segmentation_head import BEVSegmentationHead
 __all__ = {
     'AnchorHeadTemplate': AnchorHeadTemplate,
@@ -18,5 +19,6 @@ __all__ = {
     'CenterHead': CenterHead,
     'VoxelNeXtHead': VoxelNeXtHead,
     'TransFusionHead': TransFusionHead,
+    'MambaHead': MambaHead,
     'BEVSegmentationHead': BEVSegmentationHead
 }
