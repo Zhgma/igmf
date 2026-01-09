@@ -3,14 +3,23 @@ from .. import backbones_image, view_transforms, mm_backbone
 from ..backbones_image import img_neck
 from ..backbones_2d import fuser
 from ...utils.spconv_utils import find_all_spconv_keys
-from ..vmamba import build_vssm_model
+from ..vmamba import build_vmamba_model
 import torch.profiler
 class MambaFusion(Detector3DTemplate):
     def __init__(self, model_cfg, num_class, dataset):
         super().__init__(model_cfg=model_cfg, num_class=num_class, dataset=dataset)
         self.use_voxel_mamba = self.model_cfg.get('USE_VOXEL_MAMBA', False)
         self.new_order = self.model_cfg.VTRANSFORM.get('USE_MAMBA', False)
-        if self.use_voxel_mamba:
+        self.use_prebackbone = self.model_cfg.MM_BACKBONE.get('USE_PREBACKBONE', False)
+        if self.use_prebackbone:
+            self.module_topology = [
+                'vmamba', 'neck', 'vtransform',
+                'vfe', 'backbone_3d', 'mm_backbone', 
+                'map_to_bev_module', 'fuser',
+                'backbone_2d','dense_head',
+            ]
+        # if self.use_voxel_mamba:
+        elif self.use_voxel_mamba:
             self.module_topology = [
                 'vfe', 'backbone_3d', 'mm_backbone', 'map_to_bev_module', 
                 'neck','vtransform', 'fuser',
@@ -36,6 +45,14 @@ class MambaFusion(Detector3DTemplate):
                 ]
         self.module_list = self.build_networks()
         self.time_list = []
+
+    def build_vmamba(self, model_info_dict):
+        if not self.use_voxel_mamba:
+            return None, model_info_dict
+        vmamba_module = build_vmamba_model(self.model_cfg.VMAMBA)
+        model_info_dict['module_list'].append(vmamba_module)
+
+        return vmamba_module, model_info_dict
        
     def build_neck(self,model_info_dict):
         if self.model_cfg.get('NECK', None) is None:

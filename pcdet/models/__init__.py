@@ -48,12 +48,12 @@ def model_fn_decorator():
 
 
         # Only register grad hook if the debugger is active
-        if sys.gettrace() is not None:
-            for name, param in model.named_parameters():
-                if param.requires_grad:
-                    # Checking parameter size to possibly match with the error message
-                    if param.size() == torch.Size([1, 64, 1]):
-                         param.register_hook(lambda grad, name=name: grad_hook(name, grad))
+        # if sys.gettrace() is not None:
+        #     for name, param in model.named_parameters():
+        #         if param.requires_grad:
+        #             # Checking parameter size to possibly match with the error message
+        #             if param.size() == torch.Size([1, 64, 1]):
+        #                  param.register_hook(lambda grad, name=name: grad_hook(name, grad))
         loss = ret_dict['loss'].mean()
         if hasattr(model, 'update_global_step'):
             model.update_global_step()

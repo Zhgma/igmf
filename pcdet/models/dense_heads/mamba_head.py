@@ -12,6 +12,7 @@ from ...utils import loss_utils
 from ..model_utils import centernet_utils
 from ..model_utils import model_nms_utils
 from ..model_utils.mamba_utils import MambaDecodeLayer
+from ..model_utils.pointnet2_utils import PointNetFeatExtractor
 from einops import rearrange, repeat
 from functools import partial
 
@@ -42,7 +43,7 @@ class ClassDriveNorm(nn.Module):
             nn.init.zeros_(self.modulation[-1].weight)
             nn.init.zeros_(self.modulation[-1].bias)
 
-    def forward(self, query):
+    def forward(self, query, context_classes=None):
         # assert classes.shape[0] == query_feat.shape[0]
         # if self.decouple:
         #     assert condition in self.conditions
@@ -55,13 +56,10 @@ class ClassDriveNorm(nn.Module):
         #     out = out.replace_feature(out.features * (1.0 + scale) + shift)
         # point.sparse_conv_feat = out
         # point.feat = point.sparse_conv_feat.features
-        out = self.norm(query['feats'])
+        out = self.norm(query)
         if self.adaptive:
-            assert 'context_classes' in query
-            if 'classes' in query:
-                class_drive_channel = query['context_classes'][query['classes']]  # classes: (B, num_query), context_classes: (num_classes, context_channels) -> (B, num_query, context_channels)
-            else:
-                class_drive_channel = query['context_classes'].unsqueeze(0)  # (1, 1, context_channels)
+            assert context_classes is not None
+            class_drive_channel = context_classes.unsqueeze(1)  # (B, 1, context_channels)
             shift, scale = self.modulation(class_drive_channel).chunk(2, dim=-1)  # shift/scale: (B, num_query, num_features)
             out = out * (1.0 + scale) + shift  # out: (B, num_features, num_query)
         return out
@@ -136,7 +134,7 @@ class MambaHead(nn.Module):
 
         self.inference_hook = self.model_cfg.get('INFERENCE_HOOK', False)
 
-        num_points = self.model_cfg.get('NUM_POINTS', 4)
+        num_points = self.model_cfg.get('NUM_POINTS', (2 * self.query_radius + 1) ** 2)
         num_heads = self.model_cfg.NUM_HEADS
         dropout = self.model_cfg.DROPOUT
         activation = self.model_cfg.ACTIVATION
@@ -145,6 +143,7 @@ class MambaHead(nn.Module):
         self.use_mamba = self.model_cfg.get('USE_MAMBA', False)
         self.channel_mamba = self.model_cfg.get('CHANNEL_MAMBA', False)
         deformable = self.model_cfg.get('DEFORMABLE', False)
+        weight_key = self.model_cfg.get('WEIGHT_KEY', False)
         dual_scan = self.model_cfg.get('DUAL_SCAN', False)
         cross_only = self.model_cfg.get('CROSS_ONLY', True)
         self.identity = self.model_cfg.get('IDENTITY', False)
@@ -155,6 +154,14 @@ class MambaHead(nn.Module):
             # self.embedding_table = nn.Embedding(self.num_classes, self.context_channels)
             self.embedding_table = nn.Embedding(1, self.context_channels)
             norm_fn = partial(ClassDriveNorm, norm_layer=norm_fn, context_channels=self.context_channels, adaptive=True)
+
+            self.global_fclayer = nn.Sequential(
+                nn.Linear(self.context_channels, self.context_channels),
+                nn.BatchNorm1d(self.context_channels),
+                nn.ReLU(),
+                nn.Dropout(0.)
+            )
+            self.pointnet = PointNetFeatExtractor(in_dim=hidden_channel, feat_dim=self.context_channels, use_bn=True)
 
 
         loss_cls = self.model_cfg.LOSS_CONFIG.LOSS_CLS
@@ -183,7 +190,7 @@ class MambaHead(nn.Module):
         self.class_encoding = nn.Conv1d(num_class, hidden_channel, 1)
 
         if self.channel_mamba:
-            self.channel_decoder = MambaDecodeLayer(self.num_proposals, with_cp=True, dropout=dropout, dual_scan=dual_scan, deformable=False)
+            self.channel_decoder = MambaDecodeLayer(self.num_proposals, with_cp=True, dropout=dropout, cross_only=False, deformable=False)
         if self.identity:
             self.decoder = nn.Identity()
         elif self.use_mamba:
@@ -192,9 +199,9 @@ class MambaHead(nn.Module):
                 with_cp=True,
                 dropout=dropout,
                 num_points=num_points,
-                dual_scan=dual_scan,
-                deformable=deformable,
                 cross_only=cross_only,
+                deformable=deformable,
+                weight_key=weight_key,
                 self_posembed=PositionEmbeddingLearned(2, hidden_channel),
                 cross_posembed=PositionEmbeddingLearned(2, hidden_channel),
                 norm_fn=norm_fn,
@@ -313,50 +320,71 @@ class MambaHead(nn.Module):
             dim=1,
         )
 
+        # compute local key
+        top_proposals_x = top_proposals_index // x_grid # bs, num_proposals
+        top_proposals_y = top_proposals_index % y_grid # bs, num_proposals
+        
+        # bs, num_proposal, radius * 2 + 1, radius * 2 + 1
+        top_proposals_key_x = top_proposals_x[:, :, None, None] + self.query_r_coor_x[None, None, :, :].to(top_proposals.device)
+        top_proposals_key_y = top_proposals_y[:, :, None, None] + self.query_r_coor_y[None, None, :, :].to(top_proposals.device)
+        # bs, num_proposals, key_num
+        top_proposals_key_index = top_proposals_key_x.view(batch_size, top_proposals_key_x.shape[1], -1) * x_grid + top_proposals_key_y.view(batch_size, top_proposals_key_y.shape[1], -1)
+        key_mask = (top_proposals_key_index < 0) + (top_proposals_key_index >= (x_grid * y_grid))
+        top_proposals_key_index = torch.clamp(top_proposals_key_index, min=0, max=x_grid * y_grid-1)
+        num_proposals = top_proposals_key_index.shape[1]
+        key_feat = lidar_feat_flatten.gather(index=top_proposals_key_index.view(batch_size, 1, -1).expand(-1, lidar_feat_flatten.shape[1], -1), dim=-1)
+        key_feat = key_feat.view(batch_size, lidar_feat_flatten.shape[1], num_proposals, -1)  # (batch_size, C, num_proposals, (radius * 2 + 1) ** 2)
+        key_pos = bev_pos.gather(index=top_proposals_key_index.view(batch_size, 1, -1).permute(0, 2, 1).expand(-1, -1, bev_pos.shape[-1]), dim=1)
+        key_pos = key_pos.view(batch_size, num_proposals, -1, bev_pos.shape[-1])  # (batch_size, num_proposals, (radius * 2 + 1) ** 2, 2)
 
         if self.channel_mamba:
-            query_feat = self.channel_decoder(query_feat).permute(0, 2, 1)
-        if self.use_mamba:
-            reference_radius = torch.ones_like(top_proposals_index, dtype=query_feat.dtype, device=query_feat.device) * 3.0
-            if self.dataset_name == "nuScenes":
-                reference_radius[top_proposals_class == 8] = 1 # Pedestrian
-                reference_radius[top_proposals_class == 9] = 1 # Traffic_cone
-            elif self.dataset_name == "Waymo":
-                reference_radius[top_proposals_class == 1] = 1 # Pedestrian
-                reference_radius[top_proposals_class == 2] = 1 # Cyclist
-            reference_radius = torch.tensor(reference_radius, dtype=query_feat.dtype, device=query_feat.device)
+            query_feat = self.channel_decoder(query_feat, query_pos=query_pos)
 
-            query_dict = dict(feats=query_feat)
+        if self.use_mamba:
+            # reference_radius = torch.ones_like(top_proposals_index, dtype=query_feat.dtype, device=query_feat.device) * 3.0
+            # if self.dataset_name == "nuScenes":
+            #     reference_radius[top_proposals_class == 8] = 1 # Pedestrian
+            #     reference_radius[top_proposals_class == 9] = 1 # Traffic_cone
+            # elif self.dataset_name == "Waymo":
+            #     reference_radius[top_proposals_class == 1] = 1 # Pedestrian
+            #     reference_radius[top_proposals_class == 2] = 1 # Cyclist
+            # reference_radius = torch.tensor(reference_radius, dtype=query_feat.dtype, device=query_feat.device)
+
+            global_context = None
             if self.context_channels is not None:
                 # query_dict.update(dict(classes=top_proposals_class, context_classes=self.embedding_table.weight))
-                query_dict.update(dict(context_classes=self.embedding_table.weight))
+                if hasattr(self, "global_fclayer"):
+                    # 对 lidar_feat_flatten 进行全局最大池化
+                    # global_context = torch.max_pool1d(
+                    #     lidar_feat_flatten, kernel_size=lidar_feat_flatten.shape[-1]
+                    # ).view(batch_size, -1)  # (batch_size, hidden_channel)
+                    global_context = self.pointnet(lidar_feat_flatten)  # (batch_size, context_channels)
+                
+                    # 拼接全局上下文和嵌入表的均值
+                    embedding_mean = self.embedding_table.weight
+                    # global_context = torch.cat([global_context, embedding_mean], dim=-1)
+                    global_context = global_context + embedding_mean  # (batch_size, context_channels)
+                
+                    # 通过全连接层进一步处理
+                    global_context = self.global_fclayer(global_context)  # (batch_size, context_channels)
+                else:
+                    global_context = self.embedding_table.weight  # (1, context_channels)
+                assert global_context.shape[0] == 1 or global_context.shape[0] == batch_size, f"Shape mismatch: {global_context.shape[0]} vs {batch_size}"
+            
+            key_padding_mask = key_mask.view(batch_size, num_proposals, -1)  # (batch_size, num_proposals, key_num)
             # reference_points = torch.stack((top_proposals_x, top_proposals_y), -1)
-            query_feat_T = self.decoder(query_dict, lidar_feat, query_pos, reference_radius)
+            query_feat_T = query_feat.permute(0, 2, 1)  # (batch_size, num_proposals, hidden_channel) -> (batch_size, hidden_channel, num_proposals)
+            key_feat_T = key_feat.permute(0, 1, 3, 2).reshape(batch_size, -1, lidar_feat_flatten.shape[1])  # (batch_size, num_proposals, hidden_channel, key_num) -> (batch_size, num_proposals * key_num, hidden_channel)
+            key_pos = key_pos.view(batch_size, -1, key_pos.shape[-1])  # (batch_size, num_proposals, key_num, 2) -> (batch_size, num_proposals * key_num, 2)
+            query_feat_T = self.decoder(query_feat_T, key_feat_T, query_pos, key_pos, key_padding_mask, context_classes=global_context)
             query_feat = query_feat_T.permute(0, 2, 1)
             if self.inference_hook:
                 self.hook_dict["query_pos"] = query_pos
                 self.hook_dict["sampling_offset_list"] += query_pos[:, :, None, :]
         else:
-            # compute local key 
-            top_proposals_x = top_proposals_index // x_grid # bs, num_proposals
-            top_proposals_y = top_proposals_index % y_grid # bs, num_proposals
-            
-            # bs, num_proposal, radius * 2 + 1, radius * 2 + 1
-            top_proposals_key_x = top_proposals_x[:, :, None, None] + self.query_r_coor_x[None, None, :, :].to(top_proposals.device)
-            top_proposals_key_y = top_proposals_y[:, :, None, None] + self.query_r_coor_y[None, None, :, :].to(top_proposals.device)
-            # bs, num_proposals, key_num
-            top_proposals_key_index = top_proposals_key_x.view(batch_size, top_proposals_key_x.shape[1], -1) * x_grid + top_proposals_key_y.view(batch_size, top_proposals_key_y.shape[1], -1)
-            key_mask = (top_proposals_key_index < 0) + (top_proposals_key_index >= (x_grid * y_grid))
-            top_proposals_key_index = torch.clamp(top_proposals_key_index, min=0, max=x_grid * y_grid-1)
-            num_proposals = top_proposals_key_index.shape[1]
-            key_feat = lidar_feat_flatten.gather(index=top_proposals_key_index.view(batch_size, 1, -1).expand(-1, lidar_feat_flatten.shape[1], -1), dim=-1)
-            key_feat = key_feat.view(batch_size, lidar_feat_flatten.shape[1], num_proposals, -1) 
-            key_pos = bev_pos.gather(index=top_proposals_key_index.view(batch_size, 1, -1).permute(0, 2, 1).expand(-1, -1, bev_pos.shape[-1]), dim=1)
-            key_pos = key_pos.view(batch_size, num_proposals, -1, bev_pos.shape[-1])
+            key_padding_mask = key_mask.view(-1, key_mask.shape[-1])  # (batch_size * num_proposals, (radius * 2 + 1) ** 2)
             key_feat = key_feat.permute(0, 2, 1, 3).reshape(batch_size*num_proposals, lidar_feat_flatten.shape[1], -1)
             key_pos = key_pos.view(-1, key_pos.shape[2], key_pos.shape[-1])
-            key_padding_mask = key_mask.view(-1, key_mask.shape[-1])
-
             query_feat_T = query_feat.permute(0, 2, 1).reshape(batch_size*num_proposals, -1, 1)
             query_pos_T = query_pos.view(-1, 1, query_pos.shape[-1])
             query_feat_T = self.decoder(

@@ -37,6 +37,12 @@ except:
     from csms6s import SelectiveScanMamba, SelectiveScanCore, SelectiveScanOflex
     from csms6s import flops_selective_scan_fn, flops_selective_scan_ref, selective_scan_flop_jit
 
+# def tensor_custom_repr(self):
+#     return f"Tensor{tuple(self.shape)} {self.dtype} on {self.device}"
+
+# # 强行覆盖 torch.Tensor 的 __repr__ 方法
+# torch.Tensor.__repr__ = tensor_custom_repr
+
 # =====================================================
 # we have this class as linear and conv init differ from each other
 # this function enable loading from both conv2d or linear
@@ -2493,3 +2499,44 @@ class Backbone_VSSM(VSSM):
             x = norm_layer(x)
         # y = layer.downsample(x)
         return x
+
+class VMamba(Backbone_VSSM):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.use_checkpoint = kwargs.get("use_checkpoint", True)
+        self.vssm_down_block = nn.Conv2d(in_channels=self.dims[-1], out_channels=self.dims[0], kernel_size=1, stride=1, padding=0)
+
+
+    # def load_pretrained(self, ckpt=None, key="model"):
+    #     if ckpt is None:
+    #         return
+    #     try:
+    #         _ckpt = torch.load(open(ckpt, "rb"), map_location=torch.device("cpu"))
+    #         print(f"Successfully load ckpt {ckpt}")
+    #         state = _ckpt[key]
+    #         model_state = self.state_dict()
+    #         filtered = {
+    #             k: v for k, v in state.items()
+    #             if k in model_state and v.shape == model_state[k].shape
+    #         }
+    #         missing = [k for k in model_state.keys() if k not in filtered]
+    #         mismatched = [k for k, v in state.items()
+    #                       if k in model_state and v.shape != model_state[k].shape]
+    #         self.load_state_dict(filtered, strict=False)
+    #         print(f"Loaded {len(filtered)} keys. Missing: {len(missing)}, Mismatched: {len(mismatched)}")
+    #     except Exception as e:
+    #         print(f"Failed loading checkpoint form {ckpt}: {e}")
+
+    def forward(self, batch_dict):
+        imgs = batch_dict['camera_imgs'] # B, N, C, H, W
+        B, N, C, H, W = imgs.shape  # 2, 6, 3, 256, 704
+        imgs = imgs.view(B * N, C, H, W) # 12, 3, 256, 704
+        if self.use_checkpoint:
+            outs = checkpoint.checkpoint(super().forward, imgs, use_reentrant=False)  # 返回 List[Tensor], 因此必须设置 use_reentrant=False
+        else:
+            outs = super().forward(imgs)
+
+        outs[-1] = self.vssm_down_block(outs[-1])  # B*N, C, H, W
+
+        batch_dict["image_features"] = outs
+        return batch_dict

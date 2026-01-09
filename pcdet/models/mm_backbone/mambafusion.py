@@ -764,10 +764,13 @@ class MambaFusion(nn.Module):
                 - voxel_coords (Tensor[int]):
                 - image_features (Tensor[float]):
         '''
+        # mm_backbone 将多视角图像划分为 8*8 的patch，坐标（）映射到lidar中，直接加入voxel的sparsetensor，然后使用mamba融合特征，最后只取原先voxel的位置的特征
         # lidar(3d) and image(2d) preprocess
         self.used_params = set()
         batch_dict['use_all_mamba'] = self.use_all_mamba
         if self.use_all_mamba:
+            # 每张图像按 8*8 大小的patch进行划分，每个patch转换为128维特征，multi_feat形状为[num_of_voxel + num_of_patch, 128]，info 包含体素和patch的coords信息
+            # patch_info的z坐标全为0？还在image空间
             multi_feat, voxel_info, patch_info = self._input_preprocess2(batch_dict)
             multi_pos_embed_list = None
         else:
@@ -957,10 +960,11 @@ class MambaFusion(nn.Module):
 
 
                         else:
+                            # 在开始映射之后：
                             if i == self.lidar2image_start:
                                 if self.mask_out_img:
                                     out_put_ori = output.clone()
-                                    selected_indices = (lidar2image_coor[:, 2] >= 88) & (lidar2image_coor[:, 2] < 176) & (lidar2image_coor[:, 3] >= 32) & (lidar2image_coor[:, 3] < 64)
+                                    selected_indices = (lidar2image_coor[:, 2] >= 88) & (lidar2image_coor[:, 2] < 176) & (lidar2image_coor[:, 3] >= 32) & (lidar2image_coor[:, 3] < 64)  # 前面没有直接标定到一样尺度，这里还在调整？
                                     lidar2image_coor = lidar2image_coor[selected_indices]
                                     output = output[selected_indices]
                                     lidar2image_coor[:, 2] -= 88
@@ -1006,9 +1010,12 @@ class MambaFusion(nn.Module):
                         output = output + multi_pos_embeding
 
                     if self.use_winmamba:
-
+                        # 在这里将image的patch特征和voxel特征合并为一个sparse tensor进行处理，
+                        # 但是image_coords来源于patch_info，仍在图像坐标系下？voxel_coords也是直接使用batch_dict中的，没有使用前面投影到image中的坐标lidar2image_coor
+                        # 因此执行到这里，两各模态之间没有交互
                         image_coords = batch_dict['patch_coords'].clone()
-                        image_coords[:, 0] = image_coords[:, 0] + batch_dict['batch_size']
+                        image_coords[:, 0] = image_coords[:, 0] + batch_dict['batch_size']  # 将 0:batch_size留给voxel，batch_size:7*batch_size为image
+                        # 也就是说这里也没融合，是两个模态分开的，而且image模态不同视角的图像也是分开处理的
                         indices = torch.cat([batch_dict['voxel_coords'], image_coords], dim=0)
                         h_size = self.inter1_win_shape[-1]
                         output_sparse = spconv.SparseConvTensor(
@@ -1192,7 +1199,9 @@ class MambaFusion(nn.Module):
         B, N, C, H, W = imgs.shape  # 2, 6, 3, 256, 704
         imgs = imgs.view(B * N, C, H, W) # 12, 3, 256, 704
         if self.use_prebackbone:
-            imgs = batch_dict['backbone_features']
+            imgs_3d = batch_dict['spatial_features_img']
+            # imgs = batch_dict['backbone_features']
+            imgs = torch.cat(imgs_3d.unbind(dim=2), 1)  # collapse_z (B*N, C, H, W)
             imgs = imgs.permute(0, 2, 3, 1).contiguous().view(B * N, -1, 128) # [6, 2816, 128]
             hw_shape = [self.image_shape[0] // 8, self.image_shape[1] // 8] # [32, 88]
         elif self.use_vmamba_pretrain:
@@ -1332,11 +1341,12 @@ class MambaFusion(nn.Module):
         B, N, C, H, W = imgs.shape  # 2, 6, 3, 256, 704
         imgs = imgs.view(B * N, C, H, W) # 12, 3, 256, 704
         if self.use_prebackbone:
-            imgs = batch_dict['backbone_features']
+            imgs = batch_dict['image_features'][1]
+            # imgs = batch_dict['backbone_features']
             imgs = imgs.permute(0, 2, 3, 1).contiguous().view(B * N, -1, 128) # [6, 2816, 128]
             hw_shape = [self.image_shape[0] // 8, self.image_shape[1] // 8] # [32, 88]
         elif self.use_vmamba_pretrain:
-
+            # 每张图像按 8*8 大小的patch进行划分，每个patch转换为128维特征
             if self.training:
                 imgs_list = checkpoint(self.backbone_vssm, imgs, use_reentrant=False)
             else:

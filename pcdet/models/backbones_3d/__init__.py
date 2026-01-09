@@ -8,6 +8,7 @@ from .spconv_unet import UNetV2
 from .dsvt import DSVT
 # from .voxel_mamba_waymo import Voxel_Mamba_Waymo
 from .lion_backbone_one_stride import LION3DBackboneOneStride, LION3DBackboneOneStride_Sparse
+from .deformable_lion import DeformableLION
 
 __all__ = {
     'VoxelBackBone8x': VoxelBackBone8x,
@@ -24,4 +25,5 @@ __all__ = {
     # 'Voxel_Mamba_Waymo': Voxel_Mamba_Waymo,
     'LION3DBackboneOneStride': LION3DBackboneOneStride,
     'LION3DBackboneOneStride_Sparse': LION3DBackboneOneStride_Sparse,
+    'DeformableLION': DeformableLION,
 }

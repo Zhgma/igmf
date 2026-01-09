@@ -55,6 +55,7 @@ class GeneralizedLSSFPN(nn.Module):
         """
         # upsample -> cat -> conv1x1 -> conv3x3
         inputs = batch_dict['image_features'] # [12, 128, 32, 88] * 4 这里特征金字塔每层都一样？
+        # 在mambafusion中，这里的image_features并不是直接由VMamba输出的，而是VMamba输出的结果在mm_backbone中又经过了几层mamba之后的结果，每层形状都一样
         assert len(inputs) == len(self.in_channels)
 
         # build laterals

@@ -59,7 +59,8 @@ class PointPillarScatter3d(nn.Module):
 
             batch_mask = coords[:, 0] == batch_idx
             this_coords = coords[batch_mask, :]
-            indices = this_coords[:, 1] * self.ny * self.nx + this_coords[:, 2] * self.nx + this_coords[:, 3] # [num_of_voxel_]
+            # indices = this_coords[:, 1] * self.ny * self.nx + this_coords[:, 2] * self.nx + this_coords[:, 3] # [num_of_voxel_]
+            indices = this_coords[:, 2] * self.nx + this_coords[:, 3] # [num_of_voxel_]  计算pillar在BEV图上的位置不应该考虑z轴
             indices = indices.type(torch.long)
             pillars = pillar_features[batch_mask, :] # [num_of_voxel_, 128]
             pillars = pillars.t() # [128, num_of_voxel_]

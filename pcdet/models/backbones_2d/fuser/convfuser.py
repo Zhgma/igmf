@@ -397,8 +397,11 @@ class ConvFuser(nn.Module):
             batch_dict:
                 spatial_features (tensor): Bev features after muli-modal fusion
         """
-        img_bev = batch_dict['spatial_features_img']
-        lidar_bev = batch_dict['spatial_features']
+        img_bev = batch_dict['spatial_features_img']  # 来自 mm_backbone(vmamba)->neck->vtransform 的输出 [2, 80, 360, 360]
+        # img_bev = torch.cat(img_bev.unbind(dim=2), 2)
+        img_bev = img_bev.sum(dim=2, keepdim=False)  # [2, 80, 360, 360]
+        # img_bev = img_bev.mean(dim=2, keepdim=False)  # [2, 80, 360, 360]
+        lidar_bev = batch_dict['spatial_features']  # 来自 vfe->backbone3d->mm_backbone->map_to_bev 的输出 [2, 128, 360, 360]
         if self.use_vmamba:
             if self.use_checkpoint:
                 cat_bev = checkpoint.checkpoint(self.mamba_forward, img_bev, lidar_bev)

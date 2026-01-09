@@ -262,10 +262,10 @@ MODEL:
         USE_MAMBA: True
         CHANNEL_MAMBA: True
         DEFORMABLE: True
+        WEIGHT_KEY: True
         DUAL_SCAN: False
         CROSS_ONLY: True
 
-        NUM_POINTS: 8
         CONTEXT_CHANNELS: 256
 
         USE_BIAS_BEFORE_NORM: True

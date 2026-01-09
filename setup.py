@@ -140,6 +140,18 @@ if __name__ == '__main__':
                     'src/bev_pool.cpp',
                     'src/bev_pool_cuda.cu',
                 ],
-            )
+            ),
+            # make_cuda_ext(
+            #     name='dcn_3d_ext',
+            #     module='pcdet.ops.dcn_3d',
+            #     sources=[
+            #         # 'src/deform_conv.h',
+            #         'src/vision.cpp',
+            #         'src/cpu/deform_cpu.cpp',
+            #         'src/cuda/deform_conv_cuda.cu',
+            #         # 'src/cuda/deform_conv_cuda.h',
+            #         # 'src/cuda/deform_im2col_cuda.cuh',
+            #     ]
+            # ),
         ],
     )

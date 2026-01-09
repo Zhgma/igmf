@@ -3,7 +3,7 @@ from functools import partial
 
 import torch
 
-from .vmamba import VSSM
+from .vmamba import VSSM, VMamba
 try:
     from .heat import HeatM
 except:
@@ -14,6 +14,28 @@ except:
 # except Exception as e:
 #     build_vim = lambda *args, **kwargs: None
 
+def build_vmamba_model(config, is_pretrain=False):
+    model_type = config.NAME
+    if model_type in ["VMamba"]:
+        model = VMamba(
+            norm_layer=config.NORM_LAYER,
+            patch_size=config.PATCH_SIZE,
+            in_chans=config.IN_CHANS,
+            depths=config.DEPTHS,
+            out_indices=config.OUT_INDICES,
+            dims=config.DIMS,
+            ssm_d_state=config.SSM_D_STATE,
+            ssm_conv_bias=config.SSM_CONV_BIAS,
+            forward_type=config.SSM_FORWARDTYPE,
+            drop_path_rate=config.DROP_PATH_RATE,
+            downsample_version=config.DOWNSAMPLE_VERSION,
+            patchembed_version=config.PATCHEMBED_VERSION,
+            pretrained=config.PRETRAINED,
+            use_checkpoint=config.USE_CHECKPOINT,
+        )
+        return model
+
+    return None
 
 # still on developing...
 def build_vssm_model(config, is_pretrain=False):
@@ -349,6 +371,6 @@ def build_model(config, is_pretrain=False):
         model = build_vim(config, is_pretrain)
     return model
 
-
-
-
+__all__ = {
+    'VMamba': VMamba,
+}

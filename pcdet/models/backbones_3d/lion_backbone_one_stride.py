@@ -1180,6 +1180,7 @@ class LocalMamba(nn.Module):
 
         fixed_mapping_list = []
         for idx, enc in enumerate(self.encoder):
+            # 两个模态在没有对齐的情况下（BEV和image空间）直接使用一样的PE？
             pos_emb = self.get_pos_embed(spatial_shape=x.spatial_shape, coors=x.indices[:, 1:],
                                          embed_layer=self.pos_emb_list[idx])
 

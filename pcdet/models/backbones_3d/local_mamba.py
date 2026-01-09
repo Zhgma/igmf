@@ -302,8 +302,10 @@ class DownSp(spconv.SparseModule):
     def __init__(self, dim, kernel_size, stride, num_down, norm_fn, indice_key):
         super(DownSp, self).__init__()
 
+        padding = kernel_size // 2
         first_block = post_act_block(
             dim, dim, kernel_size=kernel_size, stride=stride, padding=kernel_size // 2,
+            # dim, dim, kernel_size=(1, kernel_size, kernel_size), stride=(1, stride, stride), padding=(0, padding, padding),
             norm_fn=norm_fn, indice_key=f'spconv_{indice_key}', conv_type='spconv')
 
         block_list = [first_block if stride > 1 else nn.Identity()]

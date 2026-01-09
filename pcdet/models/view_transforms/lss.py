@@ -27,10 +27,12 @@ class LSSTransform_Lite(nn.Module):
         self.use_mamba = self.model_cfg.get("USE_MAMBA", False)
         self.use_multi_block = model_cfg.get('USE_MULTI_BLOCK', False)
         self.use_pool_v2 = model_cfg.get('USE_POOL_V2', False)
+        self.collapse_z = model_cfg.get('collapse_z', True)
+
         if self.use_pool_v2:
-            self.grid_config = {'x': [-54.0, 54.0, 0.3], 'y': [-54.0, 54.0, 0.3], 'z': [-5.0, 3.0, 8.0], 'depth': [1.0, 60.0, 0.5]}
+            # self.grid_config = {'x': [-54.0, 54.0, 0.3], 'y': [-54.0, 54.0, 0.3], 'z': [-5.0, 3.0, 8.0], 'depth': [1.0, 60.0, 0.5]}
+            self.grid_config = model_cfg.get('GRID_CONFIG', {'x': [-54.0, 54.0, 0.3], 'y': [-54.0, 54.0, 0.3], 'z': [-5.0, 3.0, 8.0]})
             self.create_grid_infos(**self.grid_config)
-            self.collapse_z = model_cfg.get('collapse_z', True)
         if self.use_mamba:
             self.x_coord = None
             self.bev_size = model_cfg.get('BEV_SIZE', 360)
@@ -116,65 +118,67 @@ class LSSTransform_Lite(nn.Module):
                 nn.Linear(128, 128),
                 )
             # out_channel = 128
-            if self.mamba_downsample_scale > 1:
-                if self.mamba_downsample_scale == 2:
-                    self.mamba_downsample = nn.Sequential(
-                        nn.Conv2d(out_channel, 128, 3, padding=1, bias=False),
-                        nn.BatchNorm2d(128),
-                        nn.ReLU(True),
-                        nn.Conv2d(
-                            128,
-                            128,
-                            3,
-                            stride=self.mamba_downsample_scale,
-                            padding=1,
-                            bias=False,
-                        ),
-                        nn.BatchNorm2d(128),
-                        nn.ReLU(True),
-                        nn.Conv2d(128, 128, 3, padding=1, bias=False),
-                        nn.BatchNorm2d(128),
-                        nn.ReLU(True),
-                    )
+
+            if self.collapse_z:
+                if self.mamba_downsample_scale > 1:
+                    if self.mamba_downsample_scale == 2:
+                        self.mamba_downsample = nn.Sequential(
+                            nn.Conv2d(out_channel, 128, 3, padding=1, bias=False),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                            nn.Conv2d(
+                                128,
+                                128,
+                                3,
+                                stride=self.mamba_downsample_scale,
+                                padding=1,
+                                bias=False,
+                            ),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                            nn.Conv2d(128, 128, 3, padding=1, bias=False),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                        )
+                    else:
+                        self.mamba_downsample = nn.Sequential(
+                            nn.Conv2d(out_channel, 128, 3, padding=1, bias=False),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                            nn.Conv2d(
+                                128,
+                                128,
+                                3,
+                                stride=2,
+                                padding=1,
+                                bias=False,
+                            ),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                            nn.Conv2d(128, 128, 3, padding=1, bias=False),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                            nn.Conv2d(
+                                128,
+                                128,
+                                3,
+                                stride=2,
+                                padding=1,
+                                bias=False,
+                            ),
+                            nn.BatchNorm2d(128),
+                            nn.ReLU(True),
+                        )
+
                 else:
                     self.mamba_downsample = nn.Sequential(
                         nn.Conv2d(out_channel, 128, 3, padding=1, bias=False),
                         nn.BatchNorm2d(128),
                         nn.ReLU(True),
-                        nn.Conv2d(
-                            128,
-                            128,
-                            3,
-                            stride=2,
-                            padding=1,
-                            bias=False,
-                        ),
-                        nn.BatchNorm2d(128),
-                        nn.ReLU(True),
                         nn.Conv2d(128, 128, 3, padding=1, bias=False),
                         nn.BatchNorm2d(128),
                         nn.ReLU(True),
-                        nn.Conv2d(
-                            128,
-                            128,
-                            3,
-                            stride=2,
-                            padding=1,
-                            bias=False,
-                        ),
-                        nn.BatchNorm2d(128),
-                        nn.ReLU(True),
                     )
-
-            else:
-                self.mamba_downsample = nn.Sequential(
-                    nn.Conv2d(out_channel, 128, 3, padding=1, bias=False),
-                    nn.BatchNorm2d(128),
-                    nn.ReLU(True),
-                    nn.Conv2d(128, 128, 3, padding=1, bias=False),
-                    nn.BatchNorm2d(128),
-                    nn.ReLU(True),
-                )
             
         self.image_size = self.model_cfg.IMAGE_SIZE
         self.feature_size = self.model_cfg.FEATURE_SIZE
@@ -218,29 +222,9 @@ class LSSTransform_Lite(nn.Module):
                 nn.BatchNorm2d(in_channel),
                 nn.ReLU(True),
                 nn.Conv2d(in_channel, depth_out_channels, 1))
-        if downsample > 1:
-            assert downsample == 2, downsample
-            self.downsample = nn.Sequential(
-                nn.Conv2d(out_channel, out_channel, 3, padding=1, bias=False),
-                nn.BatchNorm2d(out_channel),
-                nn.ReLU(True),
-                nn.Conv2d(
-                    out_channel,
-                    out_channel,
-                    3,
-                    stride=downsample,
-                    padding=1,
-                    bias=False,
-                ),
-                nn.BatchNorm2d(out_channel),
-                nn.ReLU(True),
-                nn.Conv2d(out_channel, out_channel, 3, padding=1, bias=False),
-                nn.BatchNorm2d(out_channel),
-                nn.ReLU(True),
-            )
-        else:
-            # map segmentation
-            if self.model_cfg.get('USE_CONV_FOR_NO_STRIDE',False):
+        if self.collapse_z:
+            if downsample > 1:
+                assert downsample == 2, downsample
                 self.downsample = nn.Sequential(
                     nn.Conv2d(out_channel, out_channel, 3, padding=1, bias=False),
                     nn.BatchNorm2d(out_channel),
@@ -249,7 +233,7 @@ class LSSTransform_Lite(nn.Module):
                         out_channel,
                         out_channel,
                         3,
-                        stride=1,
+                        stride=downsample,
                         padding=1,
                         bias=False,
                     ),
@@ -260,7 +244,28 @@ class LSSTransform_Lite(nn.Module):
                     nn.ReLU(True),
                 )
             else:
-                self.downsample = nn.Identity()
+                # map segmentation
+                if self.model_cfg.get('USE_CONV_FOR_NO_STRIDE',False):
+                    self.downsample = nn.Sequential(
+                        nn.Conv2d(out_channel, out_channel, 3, padding=1, bias=False),
+                        nn.BatchNorm2d(out_channel),
+                        nn.ReLU(True),
+                        nn.Conv2d(
+                            out_channel,
+                            out_channel,
+                            3,
+                            stride=1,
+                            padding=1,
+                            bias=False,
+                        ),
+                        nn.BatchNorm2d(out_channel),
+                        nn.ReLU(True),
+                        nn.Conv2d(out_channel, out_channel, 3, padding=1, bias=False),
+                        nn.BatchNorm2d(out_channel),
+                        nn.ReLU(True),
+                    )
+                else:
+                    self.downsample = nn.Identity()
     def create_grid_infos(self, x, y, z, **kwargs):
         """Generate the grid information including the lower bound, interval,
         and size.
@@ -513,18 +518,18 @@ class LSSTransform_Lite(nn.Module):
             self.grid_size[2] * self.grid_size[1] * self.grid_size[0])
         ranks_bev += coor[:, 2] * (self.grid_size[1] * self.grid_size[0])
         ranks_bev += coor[:, 1] * self.grid_size[0] + coor[:, 0]
-        order = ranks_bev.argsort()
+        order = ranks_bev.argsort()  # 对ranks_bev（z, x, y, b）进行排序，返回排序后的索引
         ranks_bev, ranks_depth, ranks_feat = \
             ranks_bev[order], ranks_depth[order], ranks_feat[order]
 
         kept = torch.ones(
             ranks_bev.shape[0], device=ranks_bev.device, dtype=torch.bool)
-        kept[1:] = ranks_bev[1:] != ranks_bev[:-1]
+        kept[1:] = ranks_bev[1:] != ranks_bev[:-1]  # 找出每个voxel的起始点（点在voxel中的位置与前一个点相同则在同一个voxel中）
         interval_starts = torch.where(kept)[0].int()
         if len(interval_starts) == 0:
             return None, None, None, None, None
         interval_lengths = torch.zeros_like(interval_starts)
-        interval_lengths[:-1] = interval_starts[1:] - interval_starts[:-1]
+        interval_lengths[:-1] = interval_starts[1:] - interval_starts[:-1]  # 计算每个voxel中点的数量（后一个voxel的起始点减去当前voxel的起始点）
         interval_lengths[-1] = ranks_bev.shape[0] - interval_starts[-1]
         return ranks_bev.int().contiguous(), ranks_depth.int().contiguous(
         ), ranks_feat.int().contiguous(), interval_starts.int().contiguous(
@@ -539,8 +544,8 @@ class LSSTransform_Lite(nn.Module):
         img = x.view(int(BN/6), 6, C, H, W) # [2, 6, 256, 32, 88]
         if self.use_pool_v2:
             depth, x = self.get_cam_feats_v2(img) # [12, 118, 32, 88] [12, 80, 32, 88]
-            depth = depth.view(int(BN/6), 6, 118, 32, 88) # [2, 6, 118, 32, 88]
-            x = x.view(int(BN/6), 6, 80, 32, 88) # [2, 6, 80, 32, 88]
+            depth = depth.view(int(BN/6), 6, 118, H, W) # [2, 6, 118, 32, 88]
+            x = x.view(int(BN/6), 6, 80, H, W) # [2, 6, 80, 32, 88]
         else:
             if self.with_depth_from_lidar:
                 x = self.get_cam_feats(img, batch_dict['gt_depth'])
@@ -563,6 +568,10 @@ class LSSTransform_Lite(nn.Module):
             else:
                 x = self.bev_pool(geom, x) # [2, 80, 360, 360]
 
+        if not self.collapse_z:
+            batch_dict['spatial_features_img'] = x.contiguous() # [2, 80, 360, 360]
+            return batch_dict  # [2, 80, 16, 360, 360]  # 后面是读取LiDAR特征，然后用mamba增强图像特征的部分，修改后运行到这里LION还没执行，直接return掉
+
         x = self.downsample(x) # [2, 80, 360, 360]
         if self.use_mamba:
             if not self.template_on_device:
@@ -571,6 +580,21 @@ class LSSTransform_Lite(nn.Module):
                     for name, _ in self.curve_template.items():
                         self.curve_template[name] = self.curve_template[name].to(x.device)
             x_down = self.mamba_downsample(x)
+
+            # if not self.collapse_z and x_down.dim() == 5:
+            #     # x shape: [B, C, Z, H, W]
+            #     B, C, Z, H, W = x_down.shape
+            #     # 将 Z 维度展平到 batch 维度
+            #     x_down = x_down.permute(0, 2, 1, 3, 4).contiguous()  # [B, Z, C, H, W]
+            #     x_down = x_down.reshape(B * Z, C, H, W)  # [B*Z, C, H, W]
+            #     effective_batch_size = B * Z
+            #     original_batch_size = B
+            #     z_dim = Z
+            # else:
+            #     # x shape: [B, C, H, W]
+            #     effective_batch_size = x_down.size(0)
+            #     original_batch_size = effective_batch_size
+            #     z_dim = 1
 
             x_down = x_down.permute(0,2,3,1).contiguous() # [2, 360, 360, 80]
             batch_size = x_down.size(0)
