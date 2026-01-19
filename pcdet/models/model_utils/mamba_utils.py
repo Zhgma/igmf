@@ -390,14 +390,14 @@ class DeformableMambaBlock(nn.Module):
 
         if self.post_norm:
             if self.with_cp:
-                x_out = cp.checkpoint(self.mamba, x, *args, **kwargs)
+                x_out = cp.checkpoint(self.mamba, x, *args, **kwargs, use_reentrant=False)
                 x = x + self.drop_path(norm(x_out))
             else:
                 x = x + self.drop_path(norm(self.mamba(x, *args, **kwargs)))
         else:
             if self.with_cp:
                 x = norm(x)
-                x_out = cp.checkpoint(self.mamba, x, *args, **kwargs)
+                x_out = cp.checkpoint(self.mamba, x, *args, **kwargs, use_reentrant=False)
                 x = x + self.drop_path(x_out)
             else:
                 x = x + self.drop_path(self.mamba(norm(x), *args, **kwargs))

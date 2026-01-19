@@ -125,6 +125,9 @@ def train_one_epoch(model, optimizer, train_loader, model_func, lr_scheduler, ac
             if 'loss_iou_reg' in list(tb_dict.keys()):
                 iou_reg_loss_disp.update(tb_dict['loss_iou_reg'])
                 disp_dict.update({'loss_iou_reg': f'{iou_reg_loss_disp.avg:.4f}'})
+            if 'loss_contrastive' in list(tb_dict.keys()):
+                iou_reg_loss_disp.update(tb_dict['loss_contrastive'])
+                disp_dict.update({'loss_contrastive': f'{iou_reg_loss_disp.avg:.4f}'})
             if 'loss_drivable_area' in list(tb_dict.keys()):
                 drivable_loss_disp.update(tb_dict['loss_drivable_area'])
                 disp_dict.update({'loss_drivable_area': f'{drivable_loss_disp.avg:.4f}'})

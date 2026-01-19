@@ -99,6 +99,9 @@ class TransFusionHead(nn.Module):
         if self.model_cfg.LOSS_CONFIG.get('LOSS_IOU', False):
             self.loss_iou = True
             self.loss_iou_weight = self.model_cfg.LOSS_CONFIG.LOSS_WEIGHTS['iou_weight']
+        self.loss_contrastive = self.model_cfg.LOSS_CONFIG.get('LOSS_CONTRASTIVE', False)
+        if self.loss_contrastive:
+            self.loss_contrastive_weight = self.model_cfg.LOSS_CONFIG.LOSS_WEIGHTS['contrastive_weight']
 
         self.code_size = 10
 
@@ -299,6 +302,9 @@ class TransFusionHead(nn.Module):
             loss, tb_dict = self.loss(gt_bboxes_3d, gt_labels_3d, res)
             if 'loss_global_align' in batch_dict.keys():
                 loss += batch_dict['loss_global_align']
+            if self.loss_contrastive:
+                loss += batch_dict['loss_contrastive'] * self.loss_contrastive_weight
+                tb_dict['loss_contrastive'] = batch_dict['loss_contrastive'].item() * self.loss_contrastive_weight
             batch_dict['loss'] = loss
             batch_dict['tb_dict'] = tb_dict
         return batch_dict

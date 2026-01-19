@@ -11,8 +11,9 @@ from torch.nn import functional as F
 from ..model_utils.mamba_utils import DeformableMambaBlock
 from ...utils.spconv_utils import replace_feature, spconv
 import torch.utils.checkpoint as cp
-from pcdet.ops.dcn.modules.deform_conv import DeformConvGenerateOffset as DeformConv
 from pcdet.ops.win_coors.flattened_window_cuda import expand_selected_coords as expand_selected_coords_cuda
+# from pcdet.ops.dcn.modules.deform_conv import DeformConvGenerateOffset as DeformConv
+from .hallucination_expand import InstanceVoxelHallucination
 
 @torch.inference_mode()
 def get_window_coors_shift_v2(coords, sparse_shape, window_shape, shift=False):
@@ -211,7 +212,7 @@ class PatchMerging3D(nn.Module):
         self.num_points = 6 #3
 
 
-    def forward(self, x, coords_shift=1, diffusion_scale=4, ori_coords_height=None):
+    def forward(self, x, select_indices=None, coords_shift=1, diffusion_scale=4, ori_coords_height=None):
         assert diffusion_scale==4 or diffusion_scale==2
         x = self.sub_conv(x)
 
@@ -220,6 +221,8 @@ class PatchMerging3D(nn.Module):
         if ori_coords_height is not None and not self.diffusion:
             final_ori_coords_height = ori_coords_height.clone()
         if self.diffusion:
+            if select_indices is not None:
+                select_coords = x.indices[select_indices]
             x_feat_att = x.features.mean(-1)
             batch_size = x.batch_size
             selected_diffusion_feats_list = [x.features.clone()]
@@ -228,18 +231,29 @@ class PatchMerging3D(nn.Module):
                 selected_ori_coords_height_list = [ori_coords_height.clone()]
             for i in range(batch_size):
                 mask = x.indices[:, 0] == i
-                valid_num = mask.sum()
-                K = int(valid_num * self.diff_scale)
-                _, indices = torch.topk(x_feat_att[mask], K) # 选择最大的
+                if select_indices is not None:
+                    mask_indices = select_indices[select_coords[:, 0] == i]
+                    selected_coords_copy = x.indices[mask_indices].clone()  # [3372, 4]
+                    selected_coords_expand = selected_coords_copy.repeat(diffusion_scale, 1)  # [13488, 4]
+                    feats_expand_N, feats_expand_M = x.features[mask_indices].shape
+                    
+                    if self.return_abs_coords:
+                        selected_ori_coords_height = ori_coords_height[mask_indices].repeat(diffusion_scale)
 
-                selected_coords_copy = x.indices[mask][indices].clone() # [3372, 4]
-                selected_coords_num = selected_coords_copy.shape[0]
-                selected_coords_expand = selected_coords_copy.repeat(diffusion_scale, 1) # [13488, 4]
-                feats_expand_N, feats_expand_M = x.features[mask][indices].shape
+                else:
+                    valid_num = mask.sum()
+                    K = int(valid_num * self.diff_scale)
+                    _, indices = torch.topk(x_feat_att[mask], K) # 选择最大的
+
+                    selected_coords_copy = x.indices[mask][indices].clone() # [3372, 4]
+                    selected_coords_expand = selected_coords_copy.repeat(diffusion_scale, 1) # [13488, 4]
+                    feats_expand_N, feats_expand_M = x.features[mask][indices].shape
+                    # selected_feats_expand = x.features[mask][indices].repeat(diffusion_scale, 1) * 0.0 # [13488, 128]
+                    if self.return_abs_coords:
+                        selected_ori_coords_height = ori_coords_height[mask][indices].repeat(diffusion_scale)
+
                 selected_feats_expand = torch.zeros(feats_expand_N * diffusion_scale, feats_expand_M, device=x.features.device) # [13488, 128]
-                # selected_feats_expand = x.features[mask][indices].repeat(diffusion_scale, 1) * 0.0 # [13488, 128]
-                if self.return_abs_coords:
-                    selected_ori_coords_height = ori_coords_height[mask][indices].repeat(diffusion_scale)
+                
 
                 selected_coords_expand, selected_feats_expand = expand_selected_coords_cuda(
                     selected_coords_copy,
@@ -374,12 +388,18 @@ class LIONLayer(nn.Module):
 
     def forward(self, x, deform_feats=None):
         mappings = self.window_partition(x.indices, x.batch_size, x.spatial_shape)
+        
+        # 创建特征副本，避免原地修改
+        updated_features = x.features.clone()
 
         for i, block in enumerate(self.blocks):
             indices = mappings[self.direction[i]]
-            x_features = x.features[indices][mappings["flat2win"]]
-            x_features = x_features.view(-1, self.group_size, x.features.shape[-1])
-            if not deform_feats is None:
+            
+            # 从更新后的特征中提取
+            x_features = updated_features[indices][mappings["flat2win"]]
+            x_features = x_features.view(-1, self.group_size, updated_features.shape[-1])
+            
+            if deform_feats is not None:
                 deform_features = deform_feats[indices][mappings["flat2win"]]
                 deform_features = deform_features.view(-1, self.group_size, deform_feats.shape[-1])
             else:
@@ -387,8 +407,14 @@ class LIONLayer(nn.Module):
 
             x_features = block(x_features, deform_features)
 
-            x.features[indices] = x_features.view(-1, x_features.shape[-1])[mappings["win2flat"]]
+            x_features_flat = x_features.view(-1, x_features.shape[-1])[mappings["win2flat"]]
+            
+            # 关键修改：创建新tensor而非原地修改
+            updated_features = updated_features.clone()
+            updated_features[indices] = x_features_flat
 
+        # 使用 replace_feature 创建新的 SparseConvTensor
+        x = replace_feature(x, updated_features)
         return x
 
 
@@ -446,7 +472,7 @@ class LIONBlock(nn.Module):
                 nn.GELU(),
             )
             
-            self.dcn = DeformConv(
+            self.dcn = DeformConv(   # type: ignore
                 in_channels=dim_img,
                 out_channels=dim_img,
                 kernel_size=3,
@@ -463,25 +489,9 @@ class LIONBlock(nn.Module):
             # )
 
 
-    @staticmethod
-    def _downsample_img(x_img, stride=[2, 2, 2]):
-        if x_img is None or stride is None:
-            return x_img
-        if isinstance(stride, (list, tuple)):
-            stride = tuple(stride)
-        if all(s == 1 for s in stride):
-            return x_img
-        # stride: [x, y, z] -> pool order: (z, y, x)
-        k = (stride[2], stride[1], stride[0])
-        return F.avg_pool3d(x_img, kernel_size=k, stride=k, ceil_mode=False)
-
-
     def forward(self, x, x_img=None, stride=1):
         features = []
         index = []
-
-        if stride > 1 and x_img is not None:
-            x_img = self._downsample_img(x_img, stride=[stride, stride, stride])
 
         # offset = self.dcn.generate_offset(torch.cat([voxel_tensor.dense(), x_img], dim=1))
         # deform_feat = self.dcn(x_img, offset)  # (B C Z X Y) -> (B C Z X Y) todo -> (N C)
@@ -593,7 +603,6 @@ class DeformableLION(nn.Module):
         norm_fn = partial(nn.LayerNorm)
 
         dim = model_cfg.FEATURE_DIM
-        num_layers = model_cfg.NUM_LAYERS
         depths = model_cfg.DEPTHS
         layer_down_scales = model_cfg.LAYER_DOWN_SCALES
         direction = model_cfg.DIRECTION
@@ -601,6 +610,7 @@ class DeformableLION(nn.Module):
         shift = model_cfg.SHIFT
         diff_scale = model_cfg.DIFF_SCALE
         dims_img = model_cfg.get('DIMS_IMG', [0, 0, 0, 0])
+        self.num_layers = model_cfg.NUM_LAYERS
         self.window_shape = model_cfg.WINDOW_SHAPE
         self.group_size = model_cfg.GROUP_SIZE
         self.layer_dim = model_cfg.LAYER_DIM
@@ -609,52 +619,78 @@ class DeformableLION(nn.Module):
         
         self.n_layer = len(depths) * depths[0] * 2 * 2 + 2
 
-        down_scale_list = [[2, 2, 2],
-                           [2, 2, 2],
-                           [2, 2, 1],
-                           [1, 1, 2],
-                           [1, 1, 2]
-                           ]
-        total_down_scale_list = [down_scale_list[0]]
-        for i in range(len(down_scale_list) - 1):
-            tmp_dow_scale = [x * y for x, y in zip(total_down_scale_list[i], down_scale_list[i + 1])]
-            total_down_scale_list.append(tmp_dow_scale)
+        # down_scale_list = [[2, 2, 2],
+        #                    [2, 2, 2],
+        #                    [2, 2, 1],
+        #                    [1, 1, 2],
+        #                    [1, 1, 2]
+        #                    ]
+        # total_down_scale_list = [down_scale_list[0]]
+        # for i in range(len(down_scale_list) - 1):
+        #     tmp_dow_scale = [x * y for x, y in zip(total_down_scale_list[i], down_scale_list[i + 1])]
+        #     total_down_scale_list.append(tmp_dow_scale)
 
-        assert num_layers == len(depths)
+        assert self.num_layers == len(depths)
         assert len(layer_down_scales) == len(depths)
         assert len(layer_down_scales[0]) == depths[0]
         assert len(self.layer_dim) == len(depths)
 
+        self.use_hallucination = 'HALLUCINATION_CFG' in model_cfg.keys()
+        if self.use_hallucination:
+            self.halls = nn.ModuleList([
+                InstanceVoxelHallucination(model_cfg=model_cfg['HALLUCINATION_CFG'], down_scale=(1<<i))
+                for i in range(len(depths))
+            ])
+
+        self.linears = nn.ModuleList([
+            LIONBlock(self.layer_dim[i], depths[i], layer_down_scales[i], self.window_shape[i],
+                        self.group_size[i], direction, shift=shift, operator=self.linear_operator, layer_id=sum([depths[j]*2 for j in range(i)])*2, n_layer=self.n_layer, dim_img=dims_img[i])
+            for i in range(len(depths))
+        ])
+
+        self.downsamples = nn.ModuleList([
+            PatchMerging3D(self.layer_dim[i], self.layer_dim[i], down_scale=[1, 1, 2],
+                                 norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
+            for i in range(len(depths))
+        ])
+
+        # self.hall1 = InstanceVoxelHallucination(model_cfg=model_cfg['HALLUCINATION_CFG'], down_scale=1)
+
+        # self.linear_1 = LIONBlock(self.layer_dim[0], depths[0], layer_down_scales[0], self.window_shape[0],
+        #                             self.group_size[0], direction, shift=shift, operator=self.linear_operator, layer_id=0, n_layer=self.n_layer, dim_img=dims_img[0])  ##[27, 27, 32] --》 [13, 13, 32]
+
+        # self.dow1 = PatchMerging3D(self.layer_dim[0], self.layer_dim[0], down_scale=[1, 1, 2],
+        #                              norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
         
-        self.linear_1 = LIONBlock(self.layer_dim[0], depths[0], layer_down_scales[0], self.window_shape[0],
-                                    self.group_size[0], direction, shift=shift, operator=self.linear_operator, layer_id=0, n_layer=self.n_layer, dim_img=dims_img[0])  ##[27, 27, 32] --》 [13, 13, 32]
 
-        self.dow1 = PatchMerging3D(self.layer_dim[0], self.layer_dim[0], down_scale=[1, 1, 2],
-                                     norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
-        
+        # self.hall2 = InstanceVoxelHallucination(model_cfg=model_cfg['HALLUCINATION_CFG'], down_scale=2)
 
-        # [944, 944, 16] -> [472, 472, 8]
-        self.linear_2 = LIONBlock(self.layer_dim[1], depths[1], layer_down_scales[1], self.window_shape[1],
-                                    self.group_size[1], direction, shift=shift, operator=self.linear_operator, layer_id=8, n_layer=self.n_layer, dim_img=dims_img[1])
+        # # [944, 944, 16] -> [472, 472, 8]
+        # self.linear_2 = LIONBlock(self.layer_dim[1], depths[1], layer_down_scales[1], self.window_shape[1],
+        #                             self.group_size[1], direction, shift=shift, operator=self.linear_operator, layer_id=8, n_layer=self.n_layer, dim_img=dims_img[1])
 
-        self.dow2 = PatchMerging3D(self.layer_dim[1], self.layer_dim[1], down_scale=[1, 1, 2],
-                                     norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
+        # self.dow2 = PatchMerging3D(self.layer_dim[1], self.layer_dim[1], down_scale=[1, 1, 2],
+        #                              norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
 
 
-        #  [236, 236, 8] -> [236, 236, 4]
-        self.linear_3 = LIONBlock(self.layer_dim[2], depths[2], layer_down_scales[2], self.window_shape[2],
-                                    self.group_size[2], direction, shift=shift, operator=self.linear_operator, layer_id=16, n_layer=self.n_layer, dim_img=dims_img[2])
+        # self.hall3 = InstanceVoxelHallucination(model_cfg=model_cfg['HALLUCINATION_CFG'], down_scale=4)
 
-        self.dow3 = PatchMerging3D(self.layer_dim[2], self.layer_dim[3], down_scale=[1, 1, 2],
-                                     norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
+        # #  [236, 236, 8] -> [236, 236, 4]
+        # self.linear_3 = LIONBlock(self.layer_dim[2], depths[2], layer_down_scales[2], self.window_shape[2],
+        #                             self.group_size[2], direction, shift=shift, operator=self.linear_operator, layer_id=16, n_layer=self.n_layer, dim_img=dims_img[2])
+
+        # self.dow3 = PatchMerging3D(self.layer_dim[2], self.layer_dim[3], down_scale=[1, 1, 2],
+        #                              norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
 
 
-        #  [236, 236, 4] -> [236, 236, 2]
-        self.linear_4 = LIONBlock(self.layer_dim[3], depths[3], layer_down_scales[3], self.window_shape[3],
-                                    self.group_size[3], direction, shift=shift, operator=self.linear_operator, layer_id=24, n_layer=self.n_layer, dim_img=dims_img[3])
+        # self.hall4 = InstanceVoxelHallucination(model_cfg=model_cfg['HALLUCINATION_CFG'], down_scale=8)
 
-        self.dow4 = PatchMerging3D(self.layer_dim[3], self.layer_dim[3], down_scale=[1, 1, 2],
-                                     norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
+        # #  [236, 236, 4] -> [236, 236, 2]
+        # self.linear_4 = LIONBlock(self.layer_dim[3], depths[3], layer_down_scales[3], self.window_shape[3],
+        #                             self.group_size[3], direction, shift=shift, operator=self.linear_operator, layer_id=24, n_layer=self.n_layer, dim_img=dims_img[3])
+
+        # self.dow4 = PatchMerging3D(self.layer_dim[3], self.layer_dim[3], down_scale=[1, 1, 2],
+        #                              norm_layer=norm_fn, diffusion=diffusion, diff_scale=diff_scale, return_abs_coords=self.use_height_fidelity)
 
         self.linear_out = LIONLayer(self.layer_dim[3], 1, [13, 13, 2], 256, direction=['x', 'y'], shift=shift,
                                       operator=self.linear_operator, layer_id=32, n_layer=self.n_layer)
@@ -671,6 +707,18 @@ class DeformableLION(nn.Module):
             'x_conv3': 128,
             'x_conv4': 128
         }
+
+    @staticmethod
+    def _downsample_img(x_img, stride=[1, 1, 2]):
+        if x_img is None or stride is None:
+            return x_img
+        if isinstance(stride, (list, tuple)):
+            stride = tuple(stride)
+        if all(s == 1 for s in stride):
+            return x_img
+        # stride: [x, y, z] -> pool order: (z, y, x)
+        k = (stride[2], stride[1], stride[0])
+        return F.avg_pool3d(x_img, kernel_size=k, stride=k, ceil_mode=False)
 
     def forward(self, batch_dict):
         voxel_features = batch_dict['voxel_features']
@@ -690,48 +738,73 @@ class DeformableLION(nn.Module):
         else:
             ori_coords_height = x.indices[:, 1].to(torch.float32)
 
-        x = self.linear_1(x, img_feat_3d)
-        x1, _, ori_coords_height = self.dow1(x, ori_coords_height=ori_coords_height)  ## 14.0k --> 16.9k  [32, 1000, 1000]-->[16, 1000, 1000]
-        batch_dict['ori_coords_height_coords1'] = ori_coords_height
+        
+        # x, selected_indices = self.hall1(x, img_feat_3d, batch_dict)
+        # x = self.linear_1(x, img_feat_3d)
+        # x = self.hall1.cancel_hallucinate(x, selected_indices)
+        # x1, _, ori_coords_height = self.dow1(x, ori_coords_height=ori_coords_height)  ## 14.0k --> 16.9k  [32, 1000, 1000]-->[16, 1000, 1000]
+        # batch_dict['ori_coords_height_coords1'] = ori_coords_height
 
-        x = self.linear_2(x1, img_feat_3d, stride=2)
-        x2, _, ori_coords_height = self.dow2(x, ori_coords_height=ori_coords_height)  ## 16.9k --> 18.8k  [16, 1000, 1000]-->[8, 1000, 1000]
-        batch_dict['ori_coords_height_coords2'] = ori_coords_height
+        # x = self.linear_2(x1, img_feat_3d, stride=2)
+        # x2, _, ori_coords_height = self.dow2(x, ori_coords_height=ori_coords_height)  ## 16.9k --> 18.8k  [16, 1000, 1000]-->[8, 1000, 1000]
+        # batch_dict['ori_coords_height_coords2'] = ori_coords_height
 
-        x = self.linear_3(x2, img_feat_3d, stride=4)
-        x3, _, ori_coords_height = self.dow3(x, ori_coords_height=ori_coords_height)   ## 18.8k --> 19.1k  [8, 1000, 1000]-->[4, 1000, 1000]
-        batch_dict['ori_coords_height_coords3'] = ori_coords_height
+        # x = self.linear_3(x2, img_feat_3d, stride=4)
+        # x3, _, ori_coords_height = self.dow3(x, ori_coords_height=ori_coords_height)   ## 18.8k --> 19.1k  [8, 1000, 1000]-->[4, 1000, 1000]
+        # batch_dict['ori_coords_height_coords3'] = ori_coords_height
 
-        x = self.linear_4(x3, img_feat_3d, stride=8)
-        x4, _, ori_coords_height = self.dow4(x, ori_coords_height=ori_coords_height)  ## 19.1k --> 18.5k  [4, 1000, 1000]-->[2, 1000, 1000]
-        batch_dict['ori_coords_height_coords4'] = ori_coords_height
+        # x = self.linear_4(x3, img_feat_3d, stride=8)
+        # x4, _, ori_coords_height = self.dow4(x, ori_coords_height=ori_coords_height)  ## 19.1k --> 18.5k  [4, 1000, 1000]-->[2, 1000, 1000]
+        # batch_dict['ori_coords_height_coords4'] = ori_coords_height
 
-        x = self.linear_out(x4)
+        multi_scale_3d_features = {}
+        multi_scale_3d_strides = {}
+
+        for i in range(self.num_layers):
+            if self.use_hallucination:
+                x, selected_indices = self.halls[i](x, img_feat_3d, batch_dict)
+                x = self.linears[i](x, img_feat_3d)
+                x = self.halls[i].cancel_hallucinate(x)
+            else:
+                x = self.linears[i](x, img_feat_3d)
+                selected_indices = None
+            x, _, ori_coords_height = self.downsamples[i](x, selected_indices, ori_coords_height=ori_coords_height)  # [2h,  360, 360] --> [h, 360, 360]
+            img_feat_3d = self._downsample_img(img_feat_3d)
+            
+            batch_dict[f'ori_coords_height_coords{i+1}'] = ori_coords_height
+            multi_scale_3d_features[f'x_conv{i+1}'] = x
+            multi_scale_3d_strides[f'x_conv{i+1}'] = torch.tensor([1, 1, 2<<i], device=x.features.device).float()
+            
+
+
+        x = self.linear_out(x)
         x, _, ori_coords_height = self.dow5(x, ori_coords_height=ori_coords_height)  ## 18.5k --> 18.5k  [2, 1000, 1000]-->[1, 1000, 1000]
         batch_dict['ori_coords_height'] = ori_coords_height
 
 
         batch_dict.update({
             'encoded_spconv_tensor': x,
-            'encoded_spconv_tensor_stride': 1
+            'encoded_spconv_tensor_stride': 1,
+            'multi_scale_3d_features': multi_scale_3d_features,
+            'multi_scale_3d_strides': multi_scale_3d_strides,
         })
 
-        batch_dict.update({
-            'multi_scale_3d_features': {
-                'x_conv1': x1,
-                'x_conv2': x2,
-                'x_conv3': x3,
-                'x_conv4': x4,
-            }
-        })
-        batch_dict.update({
-            'multi_scale_3d_strides': {
-                'x_conv1': torch.tensor([1,1,2], device=x1.features.device).float(),
-                'x_conv2': torch.tensor([1,1,4], device=x1.features.device).float(),
-                'x_conv3': torch.tensor([1,1,8], device=x1.features.device).float(),
-                'x_conv4': torch.tensor([1,1,16], device=x1.features.device).float(),
-            }
-        })
+        # batch_dict.update({
+        #     'multi_scale_3d_features': {
+        #         'x_conv1': x1,
+        #         'x_conv2': x2,
+        #         'x_conv3': x3,
+        #         'x_conv4': x4,
+        #     }
+        # })
+        # batch_dict.update({
+        #     'multi_scale_3d_strides': {
+        #         'x_conv1': torch.tensor([1,1,2], device=x1.features.device).float(),
+        #         'x_conv2': torch.tensor([1,1,4], device=x1.features.device).float(),
+        #         'x_conv3': torch.tensor([1,1,8], device=x1.features.device).float(),
+        #         'x_conv4': torch.tensor([1,1,16], device=x1.features.device).float(),
+        #     }
+        # })
 
         batch_dict['voxel_coords'] = x.indices
         # assert batch_dict['voxel_coords'][:, 1].max() == 0 and batch_dict['voxel_coords'][:, 1].min() == 0
